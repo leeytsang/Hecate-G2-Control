@@ -187,27 +187,7 @@ public sealed class EdifierG2Client : IDisposable
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_session is null || !_session.IsConnected)
-            {
-                if (_session is not null)
-                    await DisposeSessionAsync().ConfigureAwait(false);
-
-                var address = _cachedAddress;
-                if (address is null)
-                    address = await FindAddressAsync(cancellationToken).ConfigureAwait(false);
-
-                if (address is null)
-                    return failure(new InvalidOperationException("未发现 EDIFIER BLE 广播"));
-
-                _cachedAddress = address;
-                AddressDiscovered?.Invoke(address.Value);
-
-                var session = await GattSession.ConnectAsync(address.Value, cancellationToken).ConfigureAwait(false);
-                session.ConnectionChanged += OnSessionConnectionChanged;
-                _session = session;
-                ReportConnection(true);
-            }
-
+            _session = await EnsureSessionAsync(cancellationToken).ConfigureAwait(false);
             return await action(_session).ConfigureAwait(false);
         }
         catch (OperationCanceledException ex)
@@ -228,6 +208,51 @@ public sealed class EdifierG2Client : IDisposable
         }
     }
 
+    private async Task<GattSession> EnsureSessionAsync(CancellationToken cancellationToken)
+    {
+        if (_session is { IsConnected: true })
+            return _session;
+
+        if (_session is not null)
+            await DisposeSessionAsync().ConfigureAwait(false);
+
+        var cachedAddress = _cachedAddress;
+        if (cachedAddress is not null)
+        {
+            try
+            {
+                return await ConnectSessionAsync(cachedAddress.Value, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // A cached address can become stale after the Bluetooth
+                // adapter is moved or the Windows device cache is rebuilt.
+                _cachedAddress = null;
+            }
+        }
+
+        var discoveredAddress = await FindAddressAsync(cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("未发现 EDIFIER BLE 广播");
+
+        return await ConnectSessionAsync(discoveredAddress, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<GattSession> ConnectSessionAsync(ulong address, CancellationToken cancellationToken)
+    {
+        var session = await GattSession.ConnectAsync(address, cancellationToken).ConfigureAwait(false);
+        var isNewAddress = _cachedAddress != address;
+        session.ConnectionChanged += OnSessionConnectionChanged;
+        _session = session;
+        _cachedAddress = address;
+        if (isNewAddress)
+            AddressDiscovered?.Invoke(address);
+        ReportConnection(true);
+        return session;
+    }
     private void OnSessionConnectionChanged(bool connected) => ReportConnection(connected);
 
     private void ReportConnection(bool connected)
